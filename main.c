@@ -22,16 +22,48 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <stdio.h>
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct
+{
+  uint16_t x[12];
+  uint16_t y[9];
+  uint8_t valid;
+} ScanFrame_t;
+
+typedef struct
+{
+  int16_t x;
+  int16_t y;
+  uint16_t strength;
+  uint8_t pen_present;
+  uint8_t valid;
+} PositionFrame_t;
 
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define FULL_TABLET 0  /* 0: isolated one-MUX bench test; 1: verified tablet */
+#define X_COILS 12
+#define Y_COILS 9
+#define PEN_THRESHOLD 150  /* Provisional; measure the actual noise floor */
+
+#define ADC_DONE  1U
+#define ADC_ERROR 2U
+
+#if FULL_TABLET
+/* Set these labels in CubeMX and confirm EXCITER_AF in main.h.
+   Verify the receiver bias/control signals before enabling this mode. */
+#if !defined(MUX_E0_N_Pin) || !defined(MUX_E1_N_Pin) || !defined(MUX_E2_N_Pin) || \
+    !defined(EXCITER_Pin) || !defined(EXCITER_AF)
+#error Configure three MUX enables and the TIM16 EXCITER pin/AF first
+#endif
+#endif
 
 /* USER CODE END PD */
 
@@ -81,6 +113,7 @@ const osMessageQueueAttr_t PositionQueue_attributes = {
   .name = "PositionQueue"
 };
 /* USER CODE BEGIN PV */
+static uint32_t adcValue;
 
 /* USER CODE END PV */
 
@@ -140,6 +173,17 @@ int main(void)
   MX_TIM16_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* TIM2: 1 us per count, free running for short delays. */
+  __HAL_TIM_SET_AUTORELOAD(&htim2, 0xFFFFFFFFU);
+  if (HAL_TIM_Base_Start(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* USER CODE END 2 */
 
@@ -166,6 +210,10 @@ int main(void)
   PositionQueueHandle = osMessageQueueNew (4, sizeof(PositionFrame_t), &PositionQueue_attributes);
 
   /* USER CODE BEGIN RTOS_QUEUES */
+  if (SampleQueueHandle == NULL || PositionQueueHandle == NULL)
+  {
+    Error_Handler();
+  }
   /* add queues, ... */
   /* USER CODE END RTOS_QUEUES */
 
@@ -180,6 +228,10 @@ int main(void)
   CommTaskHandle = osThreadNew(StartTask03, NULL, &CommTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+  if (AcqTaskHandle == NULL || PosTaskHandle == NULL || CommTaskHandle == NULL)
+  {
+    Error_Handler();
+  }
   /* add threads, ... */
   /* USER CODE END RTOS_THREADS */
 
@@ -341,7 +393,7 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 79;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4294967295;
+  htim2.Init.Period = 99;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
@@ -535,6 +587,203 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc->Instance == ADC1)
+  {
+    osThreadFlagsSet(AcqTaskHandle, ADC_DONE);
+  }
+}
+
+void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc->Instance == ADC1)
+  {
+    osThreadFlagsSet(AcqTaskHandle, ADC_ERROR);
+  }
+}
+
+static void DelayUs(uint32_t us)
+{
+  uint32_t start = __HAL_TIM_GET_COUNTER(&htim2);
+  while ((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - start) < us)
+  {
+  }
+}
+
+/* CODE 1: select coil. Original discrete SST channel mapping in full mode. */
+static void DisableMux(void)
+{
+#if FULL_TABLET
+  HAL_GPIO_WritePin(MUX_E0_N_GPIO_Port, MUX_E0_N_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(MUX_E1_N_GPIO_Port, MUX_E1_N_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(MUX_E2_N_GPIO_Port, MUX_E2_N_Pin, GPIO_PIN_SET);
+#else
+  HAL_GPIO_WritePin(MUX_EN_N_GPIO_Port, MUX_EN_N_Pin, GPIO_PIN_SET);
+#endif
+}
+
+static void SelectCoil(uint8_t index, uint8_t xAxis)
+{
+  uint8_t channel = index;
+#if FULL_TABLET
+  /* Each pair is {MUX number, address}. Mapping: upstream Patchouli SST. */
+  static const uint8_t xMap[12][2] = {
+    {2,4}, {2,6}, {2,7}, {2,5}, {1,3}, {1,0},
+    {1,1}, {1,4}, {1,7}, {0,0}, {0,4}, {0,5}
+  };
+  static const uint8_t yMap[9][2] = {
+    {0,7}, {0,6}, {0,1}, {0,2}, {1,6},
+    {2,3}, {2,0}, {2,1}, {2,2}
+  };
+  const uint8_t *coil = xAxis ? xMap[index] : yMap[index];
+  uint8_t mux = coil[0];
+  channel = coil[1];
+#else
+  (void)xAxis;
+#endif
+
+  DisableMux();
+  HAL_GPIO_WritePin(GPIOB, MUX_S0_Pin, (channel & 1U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, MUX_S1_Pin, (channel & 2U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, MUX_S2_Pin, (channel & 4U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+#if FULL_TABLET
+  if (mux == 0)
+    HAL_GPIO_WritePin(MUX_E0_N_GPIO_Port, MUX_E0_N_Pin, GPIO_PIN_RESET);
+  else if (mux == 1)
+    HAL_GPIO_WritePin(MUX_E1_N_GPIO_Port, MUX_E1_N_Pin, GPIO_PIN_RESET);
+  else
+    HAL_GPIO_WritePin(MUX_E2_N_GPIO_Port, MUX_E2_N_Pin, GPIO_PIN_RESET);
+#else
+  HAL_GPIO_WritePin(MUX_EN_N_GPIO_Port, MUX_EN_N_Pin, GPIO_PIN_RESET);
+#endif
+  DelayUs(2);  /* Initial settling time; verify on scope. */
+}
+
+#if FULL_TABLET
+static void ExciterMode(uint32_t mode)
+{
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = EXCITER_Pin;
+  gpio.Mode = mode;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  gpio.Alternate = EXCITER_AF;
+  HAL_GPIO_Init(EXCITER_GPIO_Port, &gpio);
+}
+#endif
+
+/* CODE 2: TIM16 generates the 50-cycle excitation burst. */
+static uint8_t Excite(void)
+{
+  __HAL_TIM_SET_COUNTER(&htim16, 0);
+  htim16.Instance->EGR = TIM_EGR_UG;
+  __HAL_TIM_CLEAR_FLAG(&htim16, TIM_FLAG_UPDATE);
+#if FULL_TABLET
+  ExciterMode(GPIO_MODE_AF_PP);
+#endif
+  if (HAL_TIM_PWM_Start(&htim16, TIM_CHANNEL_1) != HAL_OK)
+  {
+#if FULL_TABLET
+    ExciterMode(GPIO_MODE_INPUT);
+#endif
+    return 0;
+  }
+
+  uint32_t start = __HAL_TIM_GET_COUNTER(&htim2);
+  while ((htim16.Instance->CR1 & TIM_CR1_CEN) != 0U)
+  {
+    if ((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - start) > 150U)
+    {
+      break;
+    }
+  }
+  uint8_t complete = ((htim16.Instance->CR1 & TIM_CR1_CEN) == 0U);
+#if FULL_TABLET
+  /* Release the actual transmitter pin before opening the integrator. */
+  ExciterMode(GPIO_MODE_INPUT);
+#endif
+  if (HAL_TIM_PWM_Stop(&htim16, TIM_CHANNEL_1) != HAL_OK)
+  {
+    return 0;
+  }
+  return complete;
+}
+
+/* CODE 3: read one integrated receiver measurement through ADC/DMA. */
+static uint8_t ReadADC(uint16_t *sample)
+{
+  osThreadFlagsClear(ADC_DONE | ADC_ERROR);
+  adcValue = 0;
+  if (HAL_ADC_Start_DMA(&hadc1, &adcValue, 1) != HAL_OK)
+  {
+    return 0;
+  }
+
+  uint32_t flags = osThreadFlagsWait(ADC_DONE | ADC_ERROR, osFlagsWaitAny, 2);
+  HAL_StatusTypeDef status = HAL_ADC_Stop_DMA(&hadc1);
+  if ((flags & osFlagsError) || (flags & ADC_ERROR) ||
+      !(flags & ADC_DONE) || status != HAL_OK)
+  {
+    return 0;
+  }
+  *sample = (uint16_t)(adcValue & 0x0FFFU);
+  return 1;
+}
+
+static uint8_t TakeSample(uint8_t index, uint8_t xAxis, uint16_t *sample)
+{
+  HAL_GPIO_WritePin(DISCHARGE_GPIO_Port, DISCHARGE_Pin, GPIO_PIN_SET);
+  SelectCoil(index, xAxis);
+  uint8_t valid = Excite();
+  if (valid)
+  {
+#if FULL_TABLET
+    /* Starting values only: adjust blanking and integration on the scope. */
+    DelayUs(xAxis ? 10 : 3);
+    HAL_GPIO_WritePin(DISCHARGE_GPIO_Port, DISCHARGE_Pin, GPIO_PIN_RESET);
+    DelayUs(100);
+#endif
+    /* Bench mode: use an isolated, known DC voltage on ADC1. */
+    valid = ReadADC(sample);
+  }
+  HAL_GPIO_WritePin(DISCHARGE_GPIO_Port, DISCHARGE_Pin, GPIO_PIN_SET);
+  DisableMux();
+  return valid;
+}
+
+static uint8_t FindPeak(const uint16_t *samples, uint8_t count)
+{
+  uint8_t peak = 0;
+  for (uint8_t i = 1; i < count; i++)
+  {
+    if (samples[i] > samples[peak])
+    {
+      peak = i;
+    }
+  }
+  return peak;
+}
+
+#if FULL_TABLET
+/* CODE 6: three-point quadratic interpolation, in hundredths of a coil. */
+static int16_t Interpolate(const uint16_t *samples, uint8_t count, uint8_t peak)
+{
+  float position = peak;
+  if (peak > 0 && peak < count - 1)
+  {
+    float left = samples[peak - 1];
+    float center = samples[peak];
+    float right = samples[peak + 1];
+    float denominator = left - 2.0f * center + right;
+    if (denominator != 0.0f)
+    {
+      position += 0.5f * (left - right) / denominator;
+    }
+  }
+  return (int16_t)(position * 100.0f + 0.5f);
+}
+#endif
 
 /* USER CODE END 4 */
 
@@ -548,10 +797,42 @@ static void MX_GPIO_Init(void)
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
+  ScanFrame_t scan;
+  uint32_t nextWake = osKernelGetTickCount();
+  uint32_t period = osKernelGetTickFreq() / 200U;
+  if (period == 0U)
+  {
+    period = 1U;
+  }
+  DisableMux();
+#if FULL_TABLET
+  ExciterMode(GPIO_MODE_INPUT);
+#endif
+
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    scan = (ScanFrame_t){0};
+    scan.valid = 1;
+#if FULL_TABLET
+    for (uint8_t i = 0; i < X_COILS && scan.valid; i++)
+      scan.valid = TakeSample(i, 1, &scan.x[i]);
+    for (uint8_t i = 0; i < Y_COILS && scan.valid; i++)
+      scan.valid = TakeSample(i, 0, &scan.y[i]);
+#else
+    for (uint8_t i = 0; i < 8 && scan.valid; i++)
+      scan.valid = TakeSample(i, 1, &scan.x[i]);
+#endif
+
+    /* CODE 4: send the scan to the position task. */
+    osMessageQueuePut(SampleQueueHandle, &scan, 0, 0);
+
+    nextWake += period;
+    if (osDelayUntil(nextWake) != osOK)
+    {
+      nextWake = osKernelGetTickCount();
+      osDelay(1);
+    }
   }
   /* USER CODE END 5 */
 }
@@ -566,10 +847,41 @@ void StartDefaultTask(void *argument)
 void StartTask02(void *argument)
 {
   /* USER CODE BEGIN StartTask02 */
+  ScanFrame_t scan;
+  PositionFrame_t position;
+
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    if (osMessageQueueGet(SampleQueueHandle, &scan, NULL, osWaitForever) == osOK)
+    {
+      position = (PositionFrame_t){0};
+      position.valid = scan.valid;
+      if (scan.valid)
+      {
+#if FULL_TABLET
+        uint8_t maxX = FindPeak(scan.x, X_COILS);
+        uint8_t maxY = FindPeak(scan.y, Y_COILS);
+        position.strength = scan.x[maxX];
+
+        /* CODE 5: pen detection. */
+        position.pen_present = (scan.x[maxX] > PEN_THRESHOLD &&
+                                scan.y[maxY] > PEN_THRESHOLD);
+        if (position.pen_present)
+        {
+          /* CODE 6: X/Y position. */
+          position.x = Interpolate(scan.x, X_COILS, maxX);
+          position.y = Interpolate(scan.y, Y_COILS, maxY);
+        }
+#else
+        /* Bench mode reports a MUX channel, not a physical X/Y position. */
+        uint8_t peak = FindPeak(scan.x, 8);
+        position.x = peak;
+        position.strength = scan.x[peak];
+#endif
+      }
+      osMessageQueuePut(PositionQueueHandle, &position, 0, 0);
+    }
   }
   /* USER CODE END StartTask02 */
 }
@@ -584,10 +896,38 @@ void StartTask02(void *argument)
 void StartTask03(void *argument)
 {
   /* USER CODE BEGIN StartTask03 */
+  PositionFrame_t position;
+  char buffer[50];
+
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    if (osMessageQueueGet(PositionQueueHandle, &position, NULL, osWaitForever) == osOK)
+    {
+      /* CODE 7: format the report. */
+      int length;
+      if (!position.valid)
+      {
+        length = snprintf(buffer, sizeof(buffer), "ERR\r\n");
+      }
+      else
+      {
+#if FULL_TABLET
+        length = snprintf(buffer, sizeof(buffer), "%d,%d,%u\r\n",
+                          (int)position.x, (int)position.y,
+                          (unsigned int)position.pen_present);
+#else
+        length = snprintf(buffer, sizeof(buffer), "CH=%d,ADC=%u\r\n",
+                          (int)position.x, (unsigned int)position.strength);
+#endif
+      }
+
+      /* CODE 8: transmit through USART2. */
+      if (length > 0 && length < (int)sizeof(buffer))
+      {
+        HAL_UART_Transmit(&huart2, (uint8_t *)buffer, (uint16_t)length, 10);
+      }
+    }
   }
   /* USER CODE END StartTask03 */
 }
