@@ -114,7 +114,8 @@ const osMessageQueueAttr_t PositionQueue_attributes = {
 };
 /* USER CODE BEGIN PV */
 static uint32_t adcValue;
-
+static osSemaphoreId_t adcSem;
+static volatile uint8_t adcError;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -195,7 +196,8 @@ int main(void)
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
-  /* add semaphores, ... */
+  adcSem = osSemaphoreNew(1, 0, NULL);
+  if (adcSem == NULL) Error_Handler();
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
@@ -589,18 +591,19 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-  if (hadc->Instance == ADC1)
-  {
-    osThreadFlagsSet(AcqTaskHandle, ADC_DONE);
-  }
+if (hadc->Instance == ADC1) osSemaphoreRelease(adcSem);
 }
+
+
+
 
 void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc)
 {
-  if (hadc->Instance == ADC1)
-  {
-    osThreadFlagsSet(AcqTaskHandle, ADC_ERROR);
-  }
+if (hadc->Instance == ADC1)
+{
+adcError = 1;
+osSemaphoreRelease(adcSem);
+}
 }
 
 static void DelayUs(uint32_t us)
@@ -713,23 +716,23 @@ static uint8_t Excite(void)
 /* CODE 3: read one integrated receiver measurement through ADC/DMA. */
 static uint8_t ReadADC(uint16_t *sample)
 {
-  osThreadFlagsClear(ADC_DONE | ADC_ERROR);
-  adcValue = 0;
-  if (HAL_ADC_Start_DMA(&hadc1, &adcValue, 1) != HAL_OK)
-  {
-    return 0;
-  }
-
-  uint32_t flags = osThreadFlagsWait(ADC_DONE | ADC_ERROR, osFlagsWaitAny, 2);
-  HAL_StatusTypeDef status = HAL_ADC_Stop_DMA(&hadc1);
-  if ((flags & osFlagsError) || (flags & ADC_ERROR) ||
-      !(flags & ADC_DONE) || status != HAL_OK)
-  {
-    return 0;
-  }
-  *sample = (uint16_t)(adcValue & 0x0FFFU);
-  return 1;
+(void)osSemaphoreAcquire(adcSem, 0); // clear old token
+adcError = 0;
+adcValue = 0;
+if (HAL_ADC_Start_DMA(&hadc1, &adcValue, 1) != HAL_OK)
+return 0;
+osStatus_t result = osSemaphoreAcquire(adcSem, 2);
+if (HAL_ADC_Stop_DMA(&hadc1) != HAL_OK)
+{
+Error_Handler();
+return 0;
 }
+if (result != osOK || adcError) return 0;
+*sample = (uint16_t)(adcValue & 0x0FFFU);
+return 1;
+}
+
+
 
 static uint8_t TakeSample(uint8_t index, uint8_t xAxis, uint16_t *sample)
 {
